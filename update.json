@@ -1,20 +1,20 @@
 {
-  "version": "1.9",
-  "versionCode": 10900,
+  "version": "1.9.1",
+  "versionCode": 10901,
   "apk": {
     "arm64-v8a": {
-      "url": "https://github.com/poneslas/Docsy/releases/download/v1.9/Docsy-1.9-arm64.apk",
-      "sha256": "7658d8dde48360dc7413c9a2a0d2425a73eb78bde73d4503da37fbc8c6e040a0",
-      "size": 35240812
+      "url": "https://github.com/poneslas/Docsy/releases/download/v1.9.1/Docsy-1.9.1-arm64.apk",
+      "sha256": "c63ec607b68e061a88790a8520da916980e0a07bb68588a79ba930d05f1736ed",
+      "size": 35240808
     },
     "universal": {
-      "url": "https://github.com/poneslas/Docsy/releases/download/v1.9/Docsy-1.9-universal.apk",
-      "sha256": "a9274d12ce7f1f72663c3d37ca452444cf3b5b08d0e58da1ec576593da934493",
-      "size": 86904191
+      "url": "https://github.com/poneslas/Docsy/releases/download/v1.9.1/Docsy-1.9.1-universal.apk",
+      "sha256": "5a4e04f9eec3f699c32403b67d1131f2834e1c023dbc763524afe0efe6af77d2",
+      "size": 86904193
     }
   },
   "notes": {
-    "ru": "«Поделиться» по тапу, рейка страниц — на документах от 5 страниц.",
-    "en": "Share on tap; the page rail now appears from 5 pages on."
+    "ru": "Зум документов держит точку между пальцами и не дёргается; картинки — в «Недавних»; док картинок ровно по ширине.",
+    "en": "Document zoom keeps the point between your fingers and stays smooth; images join Recents; the image dock fills the width."
   }
 }
