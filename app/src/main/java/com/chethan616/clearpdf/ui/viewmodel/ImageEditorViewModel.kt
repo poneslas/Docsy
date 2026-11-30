@@ -9,6 +9,8 @@ import androidx.compose.ui.geometry.Rect
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.chethan616.clearpdf.data.repository.RecentFile
+import com.chethan616.clearpdf.data.repository.RecentFilesManager
 import com.chethan616.clearpdf.imageeditor.engine.Adjust
 import com.chethan616.clearpdf.imageeditor.engine.AdjustOp
 import com.chethan616.clearpdf.imageeditor.engine.BackgroundOp
@@ -192,6 +194,16 @@ class ImageEditorViewModel(app: Application) : AndroidViewModel(app) {
                 exif = exif,
                 bgAvailable = bgRemover.isAvailable
             )
+            // Images were the one viewer that never joined the Recent list — every other
+            // viewer registers the file it opened (see TextViewerViewModel and friends).
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    RecentFilesManager.addRecent(
+                        context,
+                        RecentFile(name = name, uriString = uri.toString(), timestamp = System.currentTimeMillis())
+                    )
+                }
+            }
             selectTool(Tool.Adjust)
         }
     }

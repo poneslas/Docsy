@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -318,7 +319,7 @@ fun ImageEditorScreen(
                         }
                     }
                 }
-                GlassToolbar(backdrop = glass, modifier = Modifier.fillMaxWidth()) {
+                GlassToolbar(backdrop = glass, modifier = Modifier.fillMaxWidth(), distribute = true) {
                     DockItem(Icons.Rounded.Crop, R.string.ie_tool_crop, Tool.Crop, state.tool, viewModel)
                     DockItem(Icons.Rounded.Tune, R.string.ie_tool_adjust, Tool.Adjust, state.tool, viewModel)
                     DockItem(Icons.Rounded.AutoAwesome, R.string.ie_tool_filters, Tool.Filters, state.tool, viewModel)
@@ -453,14 +454,15 @@ private fun HeaderIcon(
 }
 
 @Composable
-private fun DockItem(
+private fun RowScope.DockItem(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: Int,
     tool: Tool,
     current: Tool,
     vm: ImageEditorViewModel
 ) {
-    GlassToolButton(icon, stringResource(label), current == tool, { if (current != tool) vm.selectTool(tool) })
+    // weight(1f): an equal slot in the distributed dock (see GlassToolbar's `distribute`).
+    GlassToolButton(icon, stringResource(label), current == tool, { if (current != tool) vm.selectTool(tool) }, modifier = Modifier.weight(1f))
 }
 
 @Composable

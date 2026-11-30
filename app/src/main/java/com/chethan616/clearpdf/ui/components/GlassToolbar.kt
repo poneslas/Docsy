@@ -52,11 +52,18 @@ import com.kyant.shapes.Capsule
  * Horizontally scrollable liquid-glass capsule dock for editor tools. Content scrolls inside the
  * glass; the leading/trailing edges fade out only while there is more content in that direction.
  * Use [GlassToolButton] for the items.
+ *
+ * [distribute] spreads the items as equal-width slots across the whole capsule instead of letting
+ * them hug the leading edge at their intrinsic widths — for short docks (≤ ~8 tools). A
+ * tool-by-width row was sized for ordinary phones: on tall-narrow foldables it filled only part
+ * of the capsule and left dead glass at the trailing end. Items then need [RowScope.weight] to
+ * take their slot. Long docks (edit ribbons with 10+ tools) keep the scrollable behaviour.
  */
 @Composable
 fun GlassToolbar(
     backdrop: Backdrop,
     modifier: Modifier = Modifier,
+    distribute: Boolean = false,
     content: @Composable RowScope.() -> Unit
 ) {
     val isDark = LocalIsDarkMode.current
@@ -81,34 +88,45 @@ fun GlassToolbar(
             .clip(Capsule),
         contentAlignment = Alignment.CenterStart
     ) {
-        Row(
-            Modifier
-                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                .drawWithContent {
-                    drawContent()
-                    val fade = 24.dp.toPx()
-                    val w = size.width
-                    if (w <= 0f) return@drawWithContent
-                    val startA = if (scroll.canScrollBackward) 0f else 1f
-                    val endA = if (scroll.canScrollForward) 0f else 1f
-                    if (startA < 1f || endA < 1f) {
-                        drawRect(
-                            brush = Brush.horizontalGradient(
-                                0f to Color.Black.copy(alpha = startA),
-                                (fade / w).coerceAtMost(0.5f) to Color.Black,
-                                (1f - fade / w).coerceAtLeast(0.5f) to Color.Black,
-                                1f to Color.Black.copy(alpha = endA)
-                            ),
-                            blendMode = BlendMode.DstIn
-                        )
+        if (distribute) {
+            Row(
+                Modifier
+                    .matchParentSize()
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                content = content
+            )
+        } else {
+            Row(
+                Modifier
+                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                    .drawWithContent {
+                        drawContent()
+                        val fade = 24.dp.toPx()
+                        val w = size.width
+                        if (w <= 0f) return@drawWithContent
+                        val startA = if (scroll.canScrollBackward) 0f else 1f
+                        val endA = if (scroll.canScrollForward) 0f else 1f
+                        if (startA < 1f || endA < 1f) {
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    0f to Color.Black.copy(alpha = startA),
+                                    (fade / w).coerceAtMost(0.5f) to Color.Black,
+                                    (1f - fade / w).coerceAtLeast(0.5f) to Color.Black,
+                                    1f to Color.Black.copy(alpha = endA)
+                                ),
+                                blendMode = BlendMode.DstIn
+                            )
+                        }
                     }
-                }
-                .horizontalScroll(scroll)
-                .padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            content = content
-        )
+                    .horizontalScroll(scroll)
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                content = content
+            )
+        }
     }
 }
 

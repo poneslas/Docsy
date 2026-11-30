@@ -29,8 +29,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -121,6 +121,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -129,6 +130,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
@@ -139,6 +141,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -462,9 +465,26 @@ private fun DocxEditorContent(
     /** The paragraph field that has focus; Enter is swallowed while none has (see the root Box). */
     var focusedField by remember { mutableStateOf<Long?>(null) }
     // 1 = the page fits the screen's width, as a desktop shows a whole page.
-    var zoomTarget by rememberSaveable { mutableFloatStateOf(1f) }
-    val zoom = (zoomTarget * 20f).roundToInt() / 20f
-    val pinchFocus = remember { floatArrayOf(0f, 0f) }
+    //
+    // This is the LAYOUT zoom: it changes when a pinch settles and via "fit width", never
+    // mid-gesture — re-flowing the text on every pointer event was the jank. While the pinch
+    // runs, [gestureScale] scales the page draw-time instead (the PDF viewer's technique: its
+    // zoom layer), and the fingers' focal point is corrected per event; the layout catches up
+    // in ONE relayout when the gesture ends, with the scroll state converted so nothing on
+    // screen moves at the hand-off.
+    var zoom by rememberSaveable { mutableFloatStateOf(1f) }
+    var gestureScale by remember { mutableFloatStateOf(1f) }
+    var gestureTx by remember { mutableFloatStateOf(0f) }
+    // A commit (the post-pinch relayout) is in flight; new gestures wait for it to land.
+    var zoomCommitting by remember { mutableStateOf(false) }
+    // Scroll geometry the gesture math needs as live state (composition vals would go stale
+    // inside the pointerInput closure).
+    var layerWidthPx by remember { mutableIntStateOf(0) }
+    var viewportWidthPx by remember { mutableIntStateOf(0) }
+    var viewportHeightPx by remember { mutableIntStateOf(0) }
+    // The list's top content padding in px: layoutInfo offsets are measured in ITEM space,
+    // which starts after this padding — the anchor search must use the same space.
+    var contentTopPx by remember { mutableIntStateOf(0) }
     var activeId by remember { mutableStateOf<Long?>(null) }
     var activeValue by remember { mutableStateOf(TextFieldValue()) }
     var focusTarget by remember { mutableStateOf<Long?>(null) }
@@ -559,18 +579,8 @@ private fun DocxEditorContent(
         }
     }
 
-    // Pinch zoom keeps the point under the fingers in place.
-    var lastZoom by remember { mutableFloatStateOf(zoom) }
-    LaunchedEffect(zoom) {
-        val r = zoom / lastZoom
-        lastZoom = zoom
-        if (r == 1f) return@LaunchedEffect
-        withFrameNanos { }
-        val fx = pinchFocus[0]
-        val fy = pinchFocus[1]
-        hScroll.scrollTo(((hScroll.value + fx) * r - fx).roundToInt().coerceAtLeast(0))
-        listState.scrollBy((listState.firstVisibleItemScrollOffset + fy) * (r - 1f))
-    }
+    // (Pinch-zoom focal handling lives in the page's pointerInput below, together with the
+    // gesture layer; see the zoom state block above.)
 
     // Undo / redo replaced the document: the open field re-reads its paragraph.
     LaunchedEffect(viewModel.restoreEpoch) {
@@ -909,25 +919,6 @@ private fun DocxEditorContent(
                         // While editing, the page ends above the keyboard and the tool dock, so the
                         // paragraph being typed into is never under either.
                         .then(if (editMode) Modifier.imePadding().padding(bottom = 76.dp) else Modifier)
-                        // Two fingers zoom the page (around the point between them); one scrolls.
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
-                                do {
-                                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                                    if (event.changes.count { it.pressed } >= 2) {
-                                        val z = event.calculateZoom()
-                                        if (z != 1f) {
-                                            val c = event.calculateCentroid(useCurrent = true)
-                                            pinchFocus[0] = c.x
-                                            pinchFocus[1] = c.y
-                                            zoomTarget = (zoomTarget * z).coerceIn(1f, 5f)
-                                            event.changes.forEach { it.consume() }
-                                        }
-                                    }
-                                } while (event.changes.any { it.pressed })
-                            }
-                        }
                 ) {
                     val page = pkg.page
                     val pageWidthPt = (page.width / 20f).coerceAtLeast(72f)
@@ -971,15 +962,149 @@ private fun DocxEditorContent(
                     // container left the shared LazyListState holding a prefetch handle of the
                     // disposed list, which crashed the next measure.
                     SelectionContainer {
-                        Box(Modifier.fillMaxSize().horizontalScroll(hScroll)) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .onSizeChanged { viewportWidthPx = it.width; viewportHeightPx = it.height }
+                                // Two fingers zoom the page (around the point between them); one scrolls.
+                                // The layer scales draw-time (see the zoom state block): every event is
+                                // corrected synchronously, like the PDF viewer, and the text re-flows
+                                // exactly once — when the gesture ends. The handler lives HERE, on the
+                                // layer's own container, so the centroid and the layer's pivot share
+                                // one coordinate origin (on the outer BoxWithConstraints the header's
+                                // offset above the page silently inflated every vertical correction).
+                                .pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        // Focal scroll the list could not take YET (the reach padding
+                                        // grows only on the next frame) is kept and retried per event.
+                                        var pendingDy = 0f
+                                        var lastCy = 0f
+                                        do {
+                                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                                            if (!zoomCommitting && event.changes.count { it.pressed } >= 2) {
+                                                val z = event.calculateZoom()
+                                                val pan = event.calculatePan()
+                                                if (z != 1f || pan != Offset.Zero) {
+                                                    val c = event.calculateCentroid(useCurrent = true)
+                                                    lastCy = c.y
+                                                    val oldG = gestureScale
+                                                    // Real zoom ratio AFTER clamping the total to [1, 5].
+                                                    val total = (zoom * oldG * z).coerceIn(1f, 5f)
+                                                    val newG = total / zoom
+                                                    val s = hScroll.value.toFloat()
+                                                    if (newG != oldG) {
+                                                        // FOCAL: the layer's pivot is the content's
+                                                        // top-left, drawn at -s; the point under the fingers
+                                                        // is (fx + s - tx)/g into the page. Translate so it
+                                                        // stays put, then let the pan move 1:1 with the fingers.
+                                                        val xc = (c.x + s - gestureTx) / oldG
+                                                        gestureTx = c.x + s - xc * newG + pan.x
+                                                    } else {
+                                                        gestureTx += pan.x
+                                                    }
+                                                    // Keep the drawn page covering the viewport.
+                                                    val w = layerWidthPx * newG
+                                                    if (w > 0f) {
+                                                        val minTx = s + viewportWidthPx - w
+                                                        val maxTx = s
+                                                        gestureTx = if (minTx <= maxTx) gestureTx.coerceIn(minTx, maxTx) else (minTx + maxTx) / 2f
+                                                    }
+                                                    // Vertical focal: the layer's Y origin is this
+                                                    // container's top and the list scrolls in layout px
+                                                    // — the same math as the PDF viewer's pinch.
+                                                    val dy = c.y * (1f / oldG - 1f / newG) - pan.y / newG
+                                                    pendingDy += dy
+                                                    pendingDy -= listState.dispatchRawDelta(pendingDy)
+                                                    gestureScale = newG
+                                                    event.changes.forEach { it.consume() }
+                                                }
+                                            }
+                                        } while (event.changes.any { it.pressed })
+                                        // Gesture over: fold the layer into the layout — ONE relayout,
+                                        // then convert the scroll state so nothing on screen moves.
+                                        if (gestureScale != 1f) {
+                                            zoomCommitting = true
+                                            val g = gestureScale
+                                            val tx = gestureTx
+                                            val gutter = DeskGutter.toPx()
+                                            // MEASURED vertical anchor: the item that currently holds
+                                            // the point under the fingers, and how deep into it that
+                                            // point sits. layoutInfo offsets live in UNSCALED layout
+                                            // coordinates — during the pinch the finger sees the layer
+                                            // (scaled by the current gestureScale), so the point's
+                                            // layout position is fy/g, then minus the top padding to
+                                            // enter item space (offsets start after the padding).
+                                            val fy = lastCy
+                                            val fyItems = fy / gestureScale - contentTopPx
+                                            val holder = listState.layoutInfo.visibleItemsInfo
+                                                .firstOrNull { fyItems >= it.offset && fyItems < it.offset + it.size }
+                                            val anchorIndex = holder?.index ?: -1
+                                            val anchorDepth = if (holder != null) fyItems - holder.offset else 0f
+                                            zoom = (zoom * g).coerceIn(1f, 5f)
+                                            // Reset the layer in the SAME frame as the layout change:
+                                            // the relayout and the layer-off land together, so there is
+                                            // no double-scaled flash.
+                                            gestureScale = 1f
+                                            gestureTx = 0f
+                                            // AwaitPointerEventScope is not a CoroutineScope: launch the
+                                            // post-gesture commit on the screen's own scope.
+                                            scope.launch {
+                                                withFrameNanos { } // frame of the relayout…
+                                                withFrameNanos { } // …this one runs after it laid out
+                                                // The point anchorDepth into item K is now anchorDepth × g
+                                                // in; put it back at screen fy (a negative offset simply
+                                                // leaves the item's top below the viewport top).
+                                                if (anchorIndex >= 0) {
+                                                    // scrollToItem's offset does not include the
+                                                    // top padding: the item's screen top ends up at
+                                                    // contentTop − offset, so the target is
+                                                    // t·g − (fy − contentTop).
+                                                    listState.scrollToItem(
+                                                        anchorIndex,
+                                                        (anchorDepth * g - fy + contentTopPx).roundToInt()
+                                                    )
+                                                }
+                                                // Page coordinates grow ×g out of the fixed gutter.
+                                                hScroll.dispatchRawDelta(gutter * (1f - g) - tx)
+                                                zoomCommitting = false
+                                            }
+                                        }
+                                    }
+                                }
+                                .horizontalScroll(hScroll)
+                                // The pinch layer can draw past the layout bounds (draw-time
+                                // scale); keep it inside the page area, off the tool dock.
+                                .clipToBounds()
+                        ) {
+                            // While a pinch runs, the zoomed-out content below the fold must stay
+                            // reachable: extend the scroll range by the viewport's scaled space.
+                            // Quantized to 5% steps — the padding is a layout property and must
+                            // not remeasure on every pointer event.
+                            val gestureStep = ((gestureScale - 1f) * 20f).roundToInt() / 20f
+                            val reachBottom = if (gestureStep > 0f && viewportHeightPx > 0)
+                                with(density) { (viewportHeightPx * (gestureStep / (1f + gestureStep))).toDp() } else 0.dp
+                            val topPad = contentPadding.calculateTopPadding() + if (editMode) ribbonHeight + 8.dp else 0.dp
+                            contentTopPx = with(density) { topPad.roundToPx() }
                             LazyColumn(
                                 state = listState,
                                 contentPadding = PaddingValues(
                                     start = DeskGutter, end = DeskGutter,
-                                    top = contentPadding.calculateTopPadding() + if (editMode) ribbonHeight + 8.dp else 0.dp,
-                                    bottom = if (editMode) 16.dp else navBottom + 76.dp
+                                    top = topPad,
+                                    bottom = if (editMode) 16.dp else navBottom + 76.dp + reachBottom
                                 ),
-                                modifier = Modifier.width(pageW + DeskGutter * 2).fillMaxHeight()
+                                modifier = Modifier
+                                    .width(pageW + DeskGutter * 2)
+                                    .fillMaxHeight()
+                                    .onSizeChanged { layerWidthPx = it.width }
+                                    // The gesture zoom layer: pivot at the content's top-left
+                                    // (drawn at −hScroll), scale and translation read at draw time.
+                                    .graphicsLayer {
+                                        scaleX = gestureScale
+                                        scaleY = gestureScale
+                                        translationX = gestureTx
+                                        transformOrigin = TransformOrigin(0f, 0f)
+                                    }
                             ) {
                                 items(flat.items, key = { it.key }, contentType = { it::class }) { item ->
                                     when (item) {
@@ -1111,7 +1236,7 @@ private fun DocxEditorContent(
             ) {
                 BasicText(
                     stringResource(R.string.docx_page_of, currentPage + 1, flat.pages) +
-                        if (zoom != 1f) "  ·  ${(zoom * 100).roundToInt()}%" else "",
+                        if (zoom * gestureScale != 1f) "  ·  ${(zoom * gestureScale * 100).roundToInt()}%" else "",
                     style = TextStyle(pageInk.color, 12.sp, FontWeight.SemiBold),
                     maxLines = 1
                 )
@@ -1212,7 +1337,7 @@ private fun DocxEditorContent(
                 backdrop = screenBackdrop.glass,
                 title = stringResource(R.string.docx_go_to_page),
                 actions = {
-                    GlassDialogAction(stringResource(R.string.docx_fit_width), onClick = { zoomTarget = 1f; showGoTo = false })
+                    GlassDialogAction(stringResource(R.string.docx_fit_width), onClick = { zoom = 1f; showGoTo = false })
                     GlassDialogAction(stringResource(R.string.docx_go), onClick = { go() }, primary = true, enabled = pageInput.toIntOrNull() != null)
                 }
             ) {
